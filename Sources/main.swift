@@ -16,6 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var observers: [NSObjectProtocol] = []
     /// Whether access was granted at the last refresh, to notice when it changes.
     private var hadAccess = false
+    /// The next meeting from the last EventKit query, and when that query ran. The timer
+    /// only recomputes the countdown from this; EventKit is queried again on change.
+    private var cachedEvent: EKEvent?
+    private var lastQuery: Date?
 
     private enum Access { case granted, denied, undetermined }
 
@@ -25,8 +29,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let maxDetailLength = 100
     /// A meeting that started less than this long ago still shows as "now".
     private let nowGrace: TimeInterval = 5 * 60
-    /// How often to refresh, so the countdown is never more than this late.
+    /// How often to update the countdown, so it is never more than this late.
     private let refreshInterval: TimeInterval = 5
+    /// Longest time between EventKit queries when nothing signals a change.
+    private let requeryInterval: TimeInterval = 60
+    private let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .none
+        f.timeStyle = .short
+        return f
+    }()
+    private let datedFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .short
+        f.doesRelativeDateFormatting = true
+        return f
+    }()
     /// Choices for how far ahead to look for the next meeting, in hours.
     private let lookaheadChoices = [1, 4, 8, 24, 48, 96]
     private let lookaheadKey = "lookaheadHours"
@@ -70,14 +89,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Deliver on the main queue: EventKit may post its change notification from any thread.
         observers.append(NotificationCenter.default.addObserver(
-            forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
+            forName: .EKEventStoreChanged, object: nil, queue: .main) { [weak self] _ in self?.refresh(requery: true) })
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.refresh(requery: true) })
         observers.append(NotificationCenter.default.addObserver(
-            forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in self?.refresh() })
+            forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in self?.refresh(requery: true) })
 
         requestAccess()
-        let t = Timer(timeInterval: refreshInterval, repeats: true) { [weak self] _ in self?.refresh() }
+        let t = Timer(timeInterval: refreshInterval, repeats: true) { [weak self] _ in self?.refresh(requery: false) }
         t.tolerance = 1
         RunLoop.main.add(t, forMode: .common)
         timer = t
@@ -86,12 +105,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         // Pick up changes made in System Settings while the app was running.
         updateLoginState()
-        refresh()
+        refresh(requery: true)
     }
 
     private func requestAccess() {
         let done: (Bool, Error?) -> Void = { [weak self] _, _ in
-            DispatchQueue.main.async { self?.refresh() }
+            DispatchQueue.main.async { self?.refresh(requery: true) }
         }
         if #available(macOS 14.0, *) {
             store.requestFullAccessToEvents(completion: done)
@@ -111,7 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return status == .authorized ? .granted : .denied
     }
 
-    @objc private func refresh() {
+    /// Updates the menu bar. With requery false it reuses the cached event unless that
+    /// is stale (ended, past the "now" grace, or older than requeryInterval).
+    private func refresh(requery: Bool) {
+        var requery = requery
         switch currentAccess() {
         case .undetermined:
             // The permission prompt is still open.
@@ -119,33 +141,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             detailItem.title = "Waiting for calendar access"
             privacyItem.isHidden = true
             hadAccess = false
+            cachedEvent = nil
             return
         case .denied:
             statusItem.button?.title = "📅 No calendar access"
             detailItem.title = "NextMeeting needs access to your calendars"
             privacyItem.isHidden = false
             hadAccess = false
+            cachedEvent = nil
             return
         case .granted:
             if !hadAccess {
                 // A store created before access was granted can stay empty; start fresh.
                 store = EKEventStore()
                 hadAccess = true
+                requery = true
             }
         }
         privacyItem.isHidden = true
 
         let now = Date()
-        let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-nowGrace),
-                                                 end: now.addingTimeInterval(TimeInterval(lookaheadHours) * 3600),
-                                                 calendars: nil)
-        let next = store.events(matching: predicate)
-            .filter { !$0.isAllDay && $0.status != .canceled && !isDeclined($0) }
-            .filter { $0.startDate >= now.addingTimeInterval(-nowGrace) && $0.endDate > now }
-            .sorted { $0.startDate < $1.startDate }
-            .first
+        if let last = lastQuery, now.timeIntervalSince(last) < requeryInterval, now >= last {
+            if let e = cachedEvent, e.endDate <= now || e.startDate < now.addingTimeInterval(-nowGrace) {
+                requery = true
+            }
+        } else {
+            requery = true
+        }
+        if requery {
+            let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-nowGrace),
+                                                     end: now.addingTimeInterval(TimeInterval(lookaheadHours) * 3600),
+                                                     calendars: nil)
+            cachedEvent = store.events(matching: predicate)
+                .filter { !$0.isAllDay && $0.status != .canceled && !isDeclined($0) }
+                .filter { $0.startDate >= now.addingTimeInterval(-nowGrace) && $0.endDate > now }
+                .sorted { $0.startDate < $1.startDate }
+                .first
+            lastQuery = now
+        }
 
-        guard let event = next else {
+        guard let event = cachedEvent else {
             statusItem.button?.title = "No meetings"
             detailItem.title = "No meetings in the next \(lookaheadHours)h"
             return
@@ -170,32 +205,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// ("Tomorrow, 10:00 AM–10:30 AM"), and so does the end when the event crosses midnight.
     private func timeRange(_ start: Date, _ end: Date) -> String {
         let cal = Calendar.current
-        let time = DateFormatter()
-        time.dateStyle = .none
-        time.timeStyle = .short
-        let dated = DateFormatter()
-        dated.dateStyle = .short
-        dated.timeStyle = .short
-        dated.doesRelativeDateFormatting = true
+        let time = timeFormatter, dated = datedFormatter
         let startText = cal.isDateInToday(start) ? time.string(from: start) : dated.string(from: start)
         let endText = cal.isDate(start, inSameDayAs: end) ? time.string(from: end) : dated.string(from: end)
         return "\(startText)–\(endText)"
     }
 
-    /// Removes control and bidirectional-override characters (which can garble or spoof
-    /// the menu bar text) and collapses runs of whitespace, including newlines.
+    /// Cleans a title that came from whoever sent the invite: drops bidirectional
+    /// overrides and other invisible format characters (which can spoof the menu bar
+    /// text), keeps ZWJ/ZWNJ so emoji sequences stay intact, turns control characters
+    /// and newlines into spaces, caps stacked combining marks (so a title can't draw
+    /// tall "Zalgo" text over the menu bar), and collapses runs of whitespace.
     private func sanitize(_ raw: String?) -> String {
         let bidi: ClosedRange<UInt32> = 0x202A...0x202E
         let isolates: ClosedRange<UInt32> = 0x2066...0x2069
-        let marks: Set<UInt32> = [0x200E, 0x200F, 0x061C]
+        let directionMarks: Set<UInt32> = [0x200E, 0x200F, 0x061C]
+        let joiners: Set<UInt32> = [0x200C, 0x200D]
+        let maxStackedMarks = 2
         var scalars = String.UnicodeScalarView()
+        var markRun = 0
         for s in (raw ?? "").unicodeScalars {
-            if CharacterSet.whitespacesAndNewlines.contains(s) || CharacterSet.controlCharacters.contains(s) {
-                scalars.append(" ")
-            } else if bidi.contains(s.value) || isolates.contains(s.value) || marks.contains(s.value) {
-                continue
-            } else {
+            let v = s.value
+            if bidi.contains(v) || isolates.contains(v) || directionMarks.contains(v) { continue }
+            if joiners.contains(v) {
                 scalars.append(s)
+                continue
+            }
+            switch s.properties.generalCategory {
+            case .control, .lineSeparator, .paragraphSeparator:
+                scalars.append(" ")
+                markRun = 0
+            case .format:
+                continue
+            case .nonspacingMark, .enclosingMark:
+                if markRun < maxStackedMarks { scalars.append(s) }
+                markRun += 1
+            default:
+                if CharacterSet.whitespacesAndNewlines.contains(s) {
+                    scalars.append(" ")
+                } else {
+                    scalars.append(s)
+                }
+                markRun = 0
             }
         }
         let cleaned = String(scalars).split(separator: " ").joined(separator: " ")
@@ -223,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectLookahead(_ sender: NSMenuItem) {
         lookaheadHours = sender.tag
         updateLookaheadState()
-        refresh()
+        refresh(requery: true)
     }
 
     private func updateLookaheadState() {
@@ -244,7 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             if service.status == .enabled { try service.unregister() } else { try service.register() }
         } catch {
-            NSLog("NextMeeting: launch at login change failed: \(error)")
+            NSLog("NextMeeting: launch at login change failed: %@", "\(error)")
             let alert = NSAlert()
             alert.messageText = "Couldn't change Launch at Login"
             alert.informativeText = error.localizedDescription

@@ -12,7 +12,10 @@ APP=build/NextMeeting.app
 
 identity="${SIGN_IDENTITY:-}"
 if [[ -z "$identity" ]]; then
-  if security find-certificate -c "NextMeeting Code Signing" >/dev/null 2>&1; then
+  # find-identity (not find-certificate) proves the private key is present too. No -v:
+  # a self-signed certificate is listed as untrusted but can still sign.
+  identities="$(security find-identity -p codesigning 2>/dev/null || true)"
+  if grep -qF '"NextMeeting Code Signing"' <<<"$identities"; then
     identity="NextMeeting Code Signing"
   else
     identity="$(security find-identity -v -p codesigning 2>/dev/null \
