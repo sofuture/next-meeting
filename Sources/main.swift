@@ -19,8 +19,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let maxTitleLength = 30
     /// A meeting that started less than this long ago still shows as "now".
     private let nowGrace: TimeInterval = 5 * 60
-    /// How far ahead to look for the next meeting.
-    private let lookahead: TimeInterval = 24 * 3600
+    /// Choices for how far ahead to look for the next meeting, in hours.
+    private let lookaheadChoices = [1, 4, 8, 24, 48, 96]
+    private let lookaheadKey = "lookaheadHours"
+    private let lookaheadMenu = NSMenu()
+    private var lookaheadHours: Int {
+        get {
+            let h = UserDefaults.standard.integer(forKey: lookaheadKey)
+            return lookaheadChoices.contains(h) ? h : 24
+        }
+        set { UserDefaults.standard.set(newValue, forKey: lookaheadKey) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -33,6 +42,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         privacyItem.target = self
         privacyItem.isHidden = true
         menu.addItem(privacyItem)
+        for h in lookaheadChoices {
+            let item = NSMenuItem(title: "\(h)h", action: #selector(selectLookahead(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = h
+            lookaheadMenu.addItem(item)
+        }
+        let lookaheadItem = NSMenuItem(title: "Look Ahead", action: nil, keyEquivalent: "")
+        lookaheadItem.submenu = lookaheadMenu
+        menu.addItem(lookaheadItem)
+        updateLookaheadState()
         loginItem.target = self
         menu.addItem(loginItem)
         let quit = NSMenuItem(title: "Quit NextMeeting", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -74,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let now = Date()
         let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-nowGrace),
-                                                 end: now.addingTimeInterval(lookahead),
+                                                 end: now.addingTimeInterval(TimeInterval(lookaheadHours) * 3600),
                                                  calendars: nil)
         let next = store.events(matching: predicate)
             .filter { !$0.isAllDay && $0.status != .canceled && !isDeclined($0) }
@@ -84,7 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard let event = next else {
             statusItem.button?.title = "No meetings"
-            detailItem.title = "No meetings in the next 24 hours"
+            detailItem.title = "No meetings in the next \(lookaheadHours)h"
             return
         }
 
@@ -110,6 +129,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func isDeclined(_ event: EKEvent) -> Bool {
         guard let me = event.attendees?.first(where: { $0.isCurrentUser }) else { return false }
         return me.participantStatus == .declined
+    }
+
+    @objc private func selectLookahead(_ sender: NSMenuItem) {
+        lookaheadHours = sender.tag
+        updateLookaheadState()
+        refresh()
+    }
+
+    private func updateLookaheadState() {
+        for item in lookaheadMenu.items { item.state = item.tag == lookaheadHours ? .on : .off }
     }
 
     @objc private func openPrivacy() {
